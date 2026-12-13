@@ -43,27 +43,33 @@ button:disabled{opacity:.6}
 <main id="lock" hidden>
   <img class="logo" src="icons/icon.svg" alt="">
   <h1>Finanzen</h1>
-  <p class="sub">Gib dein Passwort ein, um die App zu entsperren.</p>
-  <form id="f">
+  <p class="sub" id="sub">Gib dein Passwort ein, um die App zu entsperren.</p>
+  <button id="face" type="button" hidden>Mit Face ID öffnen</button>
+  <form id="f" hidden>
     <input type="text" name="username" value="Finanzen" autocomplete="username" hidden>
     <input id="pw" type="password" autocomplete="current-password" placeholder="Passwort" aria-label="Passwort" required>
     <button id="go">Entsperren</button>
-    <p id="msg" role="alert"></p>
   </form>
-  <p class="foot">Nur einmal pro Gerät. Danach öffnet sich die App direkt.</p>
+  <button id="altpw" type="button" hidden>App-Passwort eingeben</button>
+  <p id="msg" role="alert"></p>
+  <p class="foot" id="foot">Nur einmal pro Gerät. Danach öffnet sich die App direkt.</p>
 </main>
 <script>
 (async () => {
   const LS = 'fin-unlock', $ = id => document.getElementById(id);
+  const enc = s => new TextEncoder().encode(s);
   const fromB64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
   const toB64 = u => btoa(String.fromCharCode(...u));
+  const rnd = n => crypto.getRandomValues(new Uint8Array(n));
   const load = (u, t) => fetch(u, { cache: 'no-cache' }).then(r => { if (!r.ok) throw new Error(r.status); return r[t](); });
   if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('sw.js').catch(() => {});
-  const show = m => { $('lock').hidden = false; $('msg').textContent = m || ''; if (!m) $('pw').focus(); };
+
+  let lock = null; try { lock = JSON.parse(localStorage.getItem('fin_lock') || 'null'); } catch (e) {}
+  const faceName = /iPhone|iPad/.test(navigator.userAgent) ? 'Face ID' : 'Touch ID';
 
   let meta, box;
   try { [meta, box] = await Promise.all([load('key.json', 'json'), load('app.enc', 'arrayBuffer')]); }
-  catch (e) { show('Die App konnte nicht geladen werden. Prüfe die Internetverbindung.'); return; }
+  catch (e) { $('lock').hidden = false; $('msg').textContent = 'Die App konnte nicht geladen werden. Prüfe die Internetverbindung.'; return; }
 
   async function openApp(raw) {
     const key = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt']);
@@ -71,24 +77,66 @@ button:disabled{opacity:.6}
     const html = new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: data.slice(0, 12) }, key, data.slice(12)));
     document.open(); document.write(html); document.close();
   }
+  const shake = () => { const l = $('lock'); l.classList.remove('shake'); void l.offsetWidth; l.classList.add('shake'); };
 
-  const saved = localStorage.getItem(LS);
-  if (saved) { try { await openApp(fromB64(saved)); return; } catch (e) { localStorage.removeItem(LS); } }
-  show();
+  // 1) Warme Sitzung: Schlüssel liegt schon im Sitzungsspeicher
+  const warm = sessionStorage.getItem(LS);
+  if (warm) { try { await openApp(fromB64(warm)); return; } catch (e) { sessionStorage.removeItem(LS); } }
 
-  $('f').addEventListener('submit', async e => {
-    e.preventDefault(); $('go').disabled = true; $('msg').textContent = '';
+  // 2) Ohne Sperre: wie bisher, Schlüssel darf dauerhaft liegen
+  if (!lock) {
+    const saved = localStorage.getItem(LS);
+    if (saved) { try { await openApp(fromB64(saved)); return; } catch (e) { localStorage.removeItem(LS); } }
+    showPassword(true);
+    return;
+  }
+
+  // 3) Mit Sperre: Face ID (PRF) entschlüsselt den Schlüssel, sonst App-Passwort. Schlüssel bleibt in der Sitzung.
+  $('sub').textContent = `Entsperre mit ${faceName}.`;
+  $('foot').textContent = `${faceName} oder dein App-Passwort öffnet die App auf diesem Gerät.`;
+  $('face').textContent = `Mit ${faceName} öffnen`; $('face').hidden = false;
+  $('altpw').textContent = 'App-Passwort eingeben'; $('altpw').hidden = false;
+  $('lock').hidden = false;
+
+  async function faceOpen(auto) {
+    $('msg').textContent = ''; $('face').disabled = true;
     try {
-      const base = await crypto.subtle.importKey('raw', new TextEncoder().encode($('pw').value), 'PBKDF2', false, ['deriveKey']);
-      const kek = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt: fromB64(meta.salt), iterations: meta.iter, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
-      const raw = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(meta.iv) }, kek, fromB64(meta.wrapped)));
-      try { localStorage.setItem(LS, toB64(raw)); } catch (er) {}
+      const a = await navigator.credentials.get({ publicKey: { challenge: rnd(32), rpId: location.hostname, allowCredentials: [{ type: 'public-key', id: fromB64(lock.id), transports: ['internal'] }], userVerification: 'required', extensions: { prf: { eval: { first: fromB64(lock.salt) } } }, timeout: 60000 } });
+      const flags = new Uint8Array(a.response.authenticatorData)[32];
+      const out = a.getClientExtensionResults()?.prf?.results?.first;
+      if ((flags & 5) !== 5 || !out) throw new Error('prf');
+      const base = await crypto.subtle.importKey('raw', new Uint8Array(out), 'HKDF', false, ['deriveKey']);
+      const wrap = await crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(32), info: enc('fin-lock-wrap-v1') }, base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+      const raw = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(lock.iv) }, wrap, fromB64(lock.ct)));
+      try { sessionStorage.setItem(LS, toB64(raw)); } catch (er) {}
       await openApp(raw);
     } catch (err) {
-      $('go').disabled = false; $('msg').textContent = 'Falsches Passwort.';
-      const l = $('lock'); l.classList.remove('shake'); void l.offsetWidth; l.classList.add('shake'); $('pw').select();
+      $('face').disabled = false; if (!auto) { $('msg').textContent = 'Nicht erkannt. Versuch es nochmal oder nimm das App-Passwort.'; shake(); }
     }
-  });
+  }
+  $('face').addEventListener('click', () => faceOpen(false));
+  $('altpw').addEventListener('click', () => { $('altpw').hidden = true; $('f').hidden = false; $('pw').focus(); });
+  bindPassword(false);
+  faceOpen(true);
+
+  function showPassword(persist) {
+    $('sub').textContent = 'Gib dein Passwort ein, um die App zu entsperren.';
+    $('f').hidden = false; $('lock').hidden = false; bindPassword(persist); $('pw').focus();
+  }
+  function bindPassword(persist) {
+    $('f').addEventListener('submit', async e => {
+      e.preventDefault(); $('go').disabled = true; $('msg').textContent = '';
+      try {
+        const base = await crypto.subtle.importKey('raw', enc($('pw').value), 'PBKDF2', false, ['deriveKey']);
+        const kek = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt: fromB64(meta.salt), iterations: meta.iter, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+        const raw = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(meta.iv) }, kek, fromB64(meta.wrapped)));
+        try { (persist ? localStorage : sessionStorage).setItem(LS, toB64(raw)); } catch (er) {}
+        await openApp(raw);
+      } catch (err) {
+        $('go').disabled = false; $('msg').textContent = 'Falsches Passwort.'; shake(); $('pw').select();
+      }
+    });
+  }
 })();
 </script>
 </body>
