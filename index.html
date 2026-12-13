@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#060608">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://joknjoeexutyrmwefnoy.supabase.co; manifest-src 'self'; worker-src 'self'; form-action 'none'; base-uri 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex, nofollow">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Finanzen">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<title>Finance Tracker</title>
+<!-- Entsperr-Seite: Die eigentliche App liegt nur verschlüsselt in app.enc.
+     Das Passwort entschlüsselt den App-Schlüssel (key.json), danach merkt sich das Gerät den Schlüssel. -->
+<style>
+:root{color-scheme:dark;--accent:#8b5cf6}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#060608;color:#f4f4f7;font:16px/1.4 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+body{background:radial-gradient(70% 45% at 20% 0%,rgb(139 92 246/.38),transparent 70%),radial-gradient(60% 40% at 100% 100%,rgb(217 70 168/.22),transparent 70%),#060608;display:grid;place-items:center;padding:calc(24px + env(safe-area-inset-top)) 24px calc(24px + env(safe-area-inset-bottom))}
+main{width:100%;max-width:340px;text-align:center}
+main[hidden]{display:none}
+.logo{width:76px;height:76px;border-radius:18px;box-shadow:0 14px 40px -12px rgb(139 92 246/.6)}
+h1{font:600 26px/1.2 ui-rounded,"SF Pro Rounded",-apple-system,system-ui,sans-serif;letter-spacing:-.02em;margin:18px 0 6px}
+.sub{color:#a3a3ae;margin:0 0 26px;font-size:15px}
+input{width:100%;height:52px;border-radius:14px;border:1px solid rgb(255 255 255/.12);background:rgb(255 255 255/.06);color:inherit;font:inherit;font-size:17px;padding:0 16px;outline:none;transition:border-color .2s,box-shadow .2s}
+input:focus{border-color:var(--accent);box-shadow:0 0 0 4px rgb(139 92 246/.22)}
+button{width:100%;height:52px;margin-top:12px;border:0;border-radius:14px;background:linear-gradient(155deg,#a78bfa,#8b5cf6 52%,#6d45d8);color:#fff;font:600 17px/1 inherit;font-family:inherit;cursor:pointer;transition:transform .15s,opacity .2s}
+button:active{transform:scale(.98)}
+button:disabled{opacity:.6}
+#msg{min-height:22px;margin:14px 0 0;color:#ff6b70;font-size:15px}
+.foot{color:#6c6c78;font-size:13px;margin-top:18px}
+.shake{animation:shake .4s cubic-bezier(.36,.07,.19,.97)}
+@keyframes shake{20%,60%{transform:translateX(-8px)}40%,80%{transform:translateX(8px)}}
+@media (prefers-reduced-motion:reduce){.shake{animation:none}}
+</style>
+</head>
+<body>
+<main id="lock" hidden>
+  <img class="logo" src="icons/icon.svg" alt="">
+  <h1>Finanzen</h1>
+  <p class="sub">Gib dein Passwort ein, um die App zu entsperren.</p>
+  <form id="f">
+    <input type="text" name="username" value="Finanzen" autocomplete="username" hidden>
+    <input id="pw" type="password" autocomplete="current-password" placeholder="Passwort" aria-label="Passwort" required>
+    <button id="go">Entsperren</button>
+    <p id="msg" role="alert"></p>
+  </form>
+  <p class="foot">Nur einmal pro Gerät. Danach öffnet sich die App direkt.</p>
+</main>
+<script>
+(async () => {
+  const LS = 'fin-unlock', $ = id => document.getElementById(id);
+  const fromB64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  const toB64 = u => btoa(String.fromCharCode(...u));
+  const load = (u, t) => fetch(u, { cache: 'no-cache' }).then(r => { if (!r.ok) throw new Error(r.status); return r[t](); });
+  if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('sw.js').catch(() => {});
+  const show = m => { $('lock').hidden = false; $('msg').textContent = m || ''; if (!m) $('pw').focus(); };
+
+  let meta, box;
+  try { [meta, box] = await Promise.all([load('key.json', 'json'), load('app.enc', 'arrayBuffer')]); }
+  catch (e) { show('Die App konnte nicht geladen werden. Prüfe die Internetverbindung.'); return; }
+
+  async function openApp(raw) {
+    const key = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt']);
+    const data = new Uint8Array(box);
+    const html = new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: data.slice(0, 12) }, key, data.slice(12)));
+    document.open(); document.write(html); document.close();
+  }
+
+  const saved = localStorage.getItem(LS);
+  if (saved) { try { await openApp(fromB64(saved)); return; } catch (e) { localStorage.removeItem(LS); } }
+  show();
+
+  $('f').addEventListener('submit', async e => {
+    e.preventDefault(); $('go').disabled = true; $('msg').textContent = '';
+    try {
+      const base = await crypto.subtle.importKey('raw', new TextEncoder().encode($('pw').value), 'PBKDF2', false, ['deriveKey']);
+      const kek = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt: fromB64(meta.salt), iterations: meta.iter, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+      const raw = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(meta.iv) }, kek, fromB64(meta.wrapped)));
+      try { localStorage.setItem(LS, toB64(raw)); } catch (er) {}
+      await openApp(raw);
+    } catch (err) {
+      $('go').disabled = false; $('msg').textContent = 'Falsches Passwort.';
+      const l = $('lock'); l.classList.remove('shake'); void l.offsetWidth; l.classList.add('shake'); $('pw').select();
+    }
+  });
+})();
+</script>
+</body>
+</html>
